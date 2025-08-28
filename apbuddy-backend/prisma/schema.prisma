@@ -1,0 +1,948 @@
+// Prisma schema file, docs: https://pris.ly/d/prisma-schema
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider      = "prisma-client"
+  output        = "../src/generated/prisma"
+  binaryTargets = ["debian-openssl-3.0.x"]
+  engineType    = "library"
+}
+
+enum FileType {
+  purchase_order
+  receiving_file
+  vendor_master_file
+  invoice
+  invoice_export
+  invoice_approved_export
+  vendor_update_export
+  payment_check_export
+  payment_ach_export
+}
+
+enum MatchingType {
+  ONE_WAY // Manual review only
+  TWO_WAY // Match invoice against PO
+  THREE_WAY // Match invoice, PO, and receiving file
+}
+
+enum ApprovalStatus {
+  Pending
+  Approved
+  Rejected
+}
+
+enum PurchaseOrderStatus {
+  Pending
+  Approved
+  Rejected
+}
+
+enum InvoiceStatus {
+  Draft
+  Pending
+  Approved
+  Disputed
+  Rejected
+  PotentialFraud
+  ConfirmedFraud
+}
+
+// Approval workflow configuration
+enum ApprovalMode {
+  SEQUENTIAL // Approvals processed one-by-one until clearance met
+  PARALLEL // All approvers must approve concurrently
+}
+
+enum ReceivingFileStatus {
+  Pending
+  Approved
+  Rejected
+}
+
+enum VendorStatus {
+  Pending
+  Approved
+  Disabled
+  Rejected
+  AwaitingBank
+  InReview
+}
+
+enum PaymentMethod {
+  Ach
+  Check
+}
+
+enum UserRole {
+  OrganizationAdmin
+  SystemAdmin
+  SystemOperator
+  CompanyAdmin
+  APSupervisor
+  APStaff
+  InvoiceApprover
+  PaymentApprover
+  Vendor
+  Auditor
+}
+
+/// Method used by the matching engine to decide a line-item match.
+enum MatchMethod {
+  exact
+  productCode
+  fuzzy
+  embedding
+  llm
+  none
+}
+
+/// Overall per-line status once numeric tolerances & matching rules applied.
+enum MatchStatus {
+  match
+  partial
+  none
+}
+
+enum ToleranceType {
+  PERCENTAGE
+  ABSOLUTE
+}
+
+enum PublishStatus {
+  Pending
+  Uploaded
+  Published
+  Error
+}
+
+model AchDetail {
+  id            Int      @id @default(autoincrement())
+  vendor        Vendor   @relation(fields: [vendorId], references: [id])
+  vendorId      Int
+  routingNumber Bytes
+  accountNumber Bytes
+  verified      Boolean?
+  approver      User?    @relation(fields: [approvedById], references: [id])
+  approvedById  Int?
+}
+
+model InvoiceApprovalMatrix {
+  id        Int                          @id @default(autoincrement())
+  company   Company                      @relation(fields: [companyId], references: [id])
+  companyId Int
+  name      String // Identifier for this approval matrix
+  isDefault Boolean                      @default(true)
+  mode      ApprovalMode                 @default(SEQUENTIAL)
+  entries   InvoiceApprovalMatrixEntry[]
+}
+
+// Entries linking approvers to an approval matrix with clearance levels
+model InvoiceApprovalMatrixEntry {
+  id            Int                   @id @default(autoincrement())
+  matrix        InvoiceApprovalMatrix @relation(fields: [matrixId], references: [id])
+  matrixId      Int
+  // CompanyUser composite relation: links to user and company
+  approver      CompanyUser           @relation(fields: [companyId, userId], references: [companyId, userId])
+  companyId     Int
+  userId        Int
+  clearance     Decimal               @db.Decimal(15, 2) // Maximum amount this approver can approve
+  sequenceOrder Int? // Optional ordering for sequential mode
+
+  @@index([matrixId])
+  @@index([companyId, userId])
+}
+
+model InvoiceApproval {
+  id            Int            @id @default(autoincrement())
+  invoice       Invoice        @relation(fields: [invoiceId], references: [id])
+  invoiceId     Int
+  approver      User?          @relation(fields: [approverId], references: [id])
+  approverId    Int?
+  status        ApprovalStatus
+  approvedAt    DateTime?
+  sequenceOrder Int?
+}
+
+model Outbox {
+  id          Int       @id @default(autoincrement())
+  aggregate   String // e.g. Invoice, PurchaseOrder
+  eventType   String // e.g. invoiceCreated, purchaseOrderImported
+  payload     Json
+  createdAt   DateTime  @default(now())
+  publishedAt DateTime?
+
+  @@index([publishedAt])
+}
+
+model User {
+  id                           Int               @id @default(autoincrement())
+  email                        String            @unique
+  name                         String?
+  passwordHash                 String?
+  totpSecret                   String?
+  twoFactorEnabled             Boolean             @default(false)
+  companies                    CompanyUser[]
+  achDetails                   AchDetail[]
+  invoiceApprovals             InvoiceApproval[]
+  createdAt                    DateTime          @default(now())
+  updatedAt                    DateTime          @default(now()) @updatedAt
+  deletedAt                    DateTime?
+  deletedBy                    Int?
+  passwordResetToken           String?
+  passwordResetTokenExpiry     DateTime?
+  emailVerificationToken       String?
+  emailVerificationTokenExpiry DateTime?
+  emailVerifiedAt              DateTime?
+  paymentApprovals             PaymentApproval[]
+  vendorApprovals              VendorApproval[]
+}
+
+model Company {
+  id                      Int                     @id @default(autoincrement())
+  name                    String
+  organizationId          Int?
+  organization            Company?                @relation("CompanyOrganization", fields: [organizationId], references: [id])
+  companies               Company[]               @relation("CompanyOrganization")
+  isOrganization          Boolean                 @default(false)
+  ftpUsername             String                  @unique
+  ftpSecretName           String
+  matchingType            MatchingType            @default(THREE_WAY)
+  users                   CompanyUser[]
+  vendors                 Vendor[]
+  documents               Document[]
+  invoices                Invoice[]
+  purchaseOrders          PurchaseOrder[]
+  receivingFiles          ReceivingFile[]
+  invoiceApprovalMatrices InvoiceApprovalMatrix[]
+  fraudSources            FraudSource[]
+  glCodes                 GlCode[]
+  country                 String?
+  administrativeArea      String?
+  locality                String?
+  postalCode              String?
+  addresses               CompanyAddress[]
+  createdAt               DateTime                @default(now())
+  updatedAt               DateTime                @updatedAt
+  deletedAt               DateTime?
+  deletedBy               Int?
+  PaymentMatrix           PaymentMatrix[]
+  VendorMatrix            VendorMatrix[]
+  Payment                 Payment[]
+  PaymentExport           PaymentExport[]
+  FileMapping             FileMapping[]
+  CompanyConfig           CompanyConfig[]
+}
+
+model CompanyUser {
+  userId                     Int
+  companyId                  Int
+  role                       UserRole
+  user                       User                         @relation(fields: [userId], references: [id], map: "FK_CompanyUser_User")
+  company                    Company                      @relation(fields: [companyId], references: [id], map: "FK_CompanyUser_Company")
+  InvoiceApprovalMatrixEntry InvoiceApprovalMatrixEntry[]
+  PaymentMatrixEntry         PaymentMatrixEntry[]
+  VendorMatrixEntry          VendorMatrixEntry[]
+
+  @@id([userId, companyId])
+}
+
+model Vendor {
+  id                  Int                 @id @default(autoincrement())
+  name                String
+  erpId               String?
+  company             Company             @relation(fields: [companyId], references: [id])
+  companyId           Int
+  documents           Document[]
+  invoices            Invoice[]
+  purchaseOrders      PurchaseOrder[]
+  receivingFiles      ReceivingFile[]
+  achDetails          AchDetail[]
+  status              VendorStatus
+  toleranceType       ToleranceType       @default(PERCENTAGE)
+  toleranceValue      Float               @default(0)
+  /// JSON tiers mapping unit price ranges to percentage tolerance.
+  /// Example: "0-1000:5,1000-10000:3,10000-:1"
+  priceToleranceTiers String?
+  email               String?
+  country             String?
+  administrativeArea  String?
+  locality            String?
+  postalCode          String?
+  paymentTerms        String?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  deletedAt           DateTime?
+  Payment             Payment[]
+  VendorInviteToken   VendorInviteToken[]
+  VendorApproval      VendorApproval[]
+
+  @@unique([companyId, erpId])
+}
+
+model Email {
+  id             BigInt        @id @default(autoincrement())
+  messageId      String        @unique
+  subject        String
+  senderEmail    String
+  toEmail        String
+  recipientEmail String
+  receivedAt     DateTime
+  gcsPath        String
+  publishStatus  PublishStatus @default(Pending)
+  headers        Json
+  attachments    Json
+  errorMsg       String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([senderEmail])
+  @@index([toEmail])
+  @@index([recipientEmail])
+  @@index([receivedAt])
+  @@index([publishStatus])
+}
+
+model Document {
+  id             Int             @id @default(autoincrement())
+  company        Company         @relation(fields: [companyId], references: [id])
+  companyId      Int
+  vendor         Vendor          @relation(fields: [vendorId], references: [id])
+  vendorId       Int
+  invoices       Invoice[]
+  purchaseOrders PurchaseOrder[]
+  receivingFiles ReceivingFile[]
+  filePath       String
+  fileType       FileType
+  fileMimeType   String
+  status         String?
+  metadata       Json?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  @@index([companyId])
+  @@index([vendorId])
+}
+
+model Invoice {
+  id                  Int               @id @default(autoincrement())
+  invoiceNumber       String
+  rawInvoiceNumber    String?
+  invoiceDate         DateTime?
+  purchaseOrderNumber String?
+  company             Company           @relation(fields: [companyId], references: [id])
+  companyId           Int
+  vendor              Vendor            @relation(fields: [vendorId], references: [id])
+  vendorId            Int
+  document            Document?         @relation(fields: [documentId], references: [id])
+  documentId          Int?
+  items               InvoiceItem[]
+  invoiceApprovals    InvoiceApproval[]
+  tax                 Decimal?          @db.Decimal(15, 2)
+  totalAmount         Decimal           @db.Decimal(15, 2)
+  paymentTerms        String
+  dueDate             DateTime
+  status              InvoiceStatus
+  fraudFlagged        Boolean           @default(false)
+  needsReview         Boolean           @default(false)
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+  deletedAt           DateTime?
+  PaymentApproval     PaymentApproval[]
+  Payment             Payment?          @relation(fields: [paymentId], references: [id])
+  paymentId           Int?
+
+  // New Header Variables
+  batchNumber             String?
+  companyCode             String?
+  currency                String?
+  discountTerms           String?
+  discountAmount          Decimal?  @db.Decimal(15, 2)
+  documentDate            DateTime?
+  documentType            String?
+  exchangeRate            Float?
+  invoiceType             String?
+  memo                    String? // For Memo / Description
+  postingDate             DateTime? // GL Date
+  referenceNumber         String? // PO Reference or other reference
+  supplierSite            String? // Vendor Location
+  totalInvoiceAmountGross Decimal?  @db.Decimal(15, 2)
+  totalInvoiceAmountNet   Decimal?  @db.Decimal(15, 2)
+  vendorContactInfo       String?
+  erpVendorId             String? // Vendor ID from the invoice document
+  erpVendorName           String? // Vendor Name from the invoice document
+
+  // Other Variables (Additional Invoice Metadata)
+  approvalHistory         Json?
+  approvalWorkflowDetails Json?
+  datePaid                DateTime?
+  freightCharges          Decimal?               @db.Decimal(15, 2) // Shipping Charges
+  handlingCharges         Decimal?               @db.Decimal(15, 2)
+  invoicePaymentStatus    String?
+  invoiceValidationStatus String?
+  paymentMethodUsed       String? // Specific payment method used for this invoice
+  paymentReference        String?
+  roundingAdjustments     Decimal?               @db.Decimal(15, 2)
+  salesTaxAmount          Decimal?               @db.Decimal(15, 2) // Specific Sales Tax
+  userDefinedFields       Json?
+  vatAmount               Decimal?               @db.Decimal(15, 2)
+  withholdingTaxAmount    Decimal?               @db.Decimal(15, 2)
+  MatchReport             MatchReport[]
+  /// Links this invoice to one or more purchase orders (many-to-many)
+  purchaseOrderLinks      InvoicePurchaseOrder[]
+  LineConsumption         LineConsumption[]
+
+  @@unique([companyId, vendorId, invoiceNumber])
+}
+
+/// Join table linking invoices to purchase orders
+model InvoicePurchaseOrder {
+  id              Int           @id @default(autoincrement())
+  invoice         Invoice       @relation(fields: [invoiceId], references: [id])
+  invoiceId       Int
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  purchaseOrderId Int
+
+  @@index([invoiceId])
+  @@index([purchaseOrderId])
+}
+
+model InvoiceItem {
+  id                 Int      @id @default(autoincrement())
+  invoice            Invoice  @relation(fields: [invoiceId], references: [id])
+  invoiceId          Int
+  productCode        String? // Maps to Item Number / Product Code
+  description        String
+  quantity           Float
+  amount             Decimal  @db.Decimal(15, 2) // Extended Amount / Line Total
+  subtotal           Decimal? @db.Decimal(15, 2)
+  unitPrice          Decimal  @db.Decimal(15, 2)
+  unitOfMeasure      String?
+  lineDiscountAmount Decimal? @db.Decimal(15, 2)
+  taxRate            Float?
+  lineTaxAmount      Decimal? @db.Decimal(15, 2)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  // New Line Item Variables
+  batchLotNumber          String?
+  costCenter              String?
+  deliveryDate            DateTime?
+  discountPercent         Float? // Line Discount Percent
+  financialDimensions     Json?
+  glAccount               String? // G/L Account
+  internalOrderNumber     String? // Analytic Account
+  jobWorkOrderNumber      String?
+  lineNumber              Int?
+  materialInventoryID     String?
+  projectNumber           String?
+  purchaseOrderLineNumber String?
+  spendCategory           String? // Expense Type
+  taxCode                 String?
+  taxClassification       String?
+  warehouseLocation       String?
+  MatchReportLine         MatchReportLine[]
+  LineConsumption         LineConsumption[]
+}
+
+model PurchaseOrder {
+  id                  Int       @id @default(autoincrement())
+  // Core PO Identification
+  purchaseOrderNumber String
+  purchaseOrderDate   DateTime? // Date PO is issued
+  poType              String?
+  revisionNumber      Int?
+  createdAt           DateTime  @default(now()) // Maps to creationDateTime
+  updatedAt           DateTime  @updatedAt
+
+  // Relational IDs
+  companyId  Int
+  vendorId   Int
+  documentId Int?
+
+  // Relationships
+  company        Company             @relation(fields: [companyId], references: [id])
+  vendor         Vendor              @relation(fields: [vendorId], references: [id])
+  document       Document?           @relation(fields: [documentId], references: [id])
+  items          PurchaseOrderItem[]
+  receivingFiles ReceivingFile[]
+
+  // Amounts and Currency
+  totalAmount            Decimal  @db.Decimal(15, 2)
+  currency               String?
+  exchangeRate           Float?
+  freightShippingCharges Decimal? @db.Decimal(15, 2)
+  miscellaneousCharges   Json? // Other additional charges or allowances
+
+  // Vendor (Supplier) Information
+  erpVendorId   String? // Vendor ID/Code from source
+  vendorAddress String?
+  vendorContact String?
+
+  // Company (Buyer) Information
+  buyingCompany          String?
+  purchasingOrganization String?
+  buyerName              String?
+  buyerId                String?
+  createdBy              String? // User who entered PO
+
+  // Dates and Terms
+  paymentTerms     String?
+  deliveryTerms    String? // Incoterms
+  lastApprovalDate DateTime?
+  downPaymentTerms Json?
+  retentionTerms   Json?
+
+  // Status and Workflow
+  status             PurchaseOrderStatus // Maps to poStatus from canonical fields
+  poStatusSource     String? // Raw PO Status from source, if different from mapped enum
+  approvalWorkflowId String?
+  approverNames      Json? // List of approvers, dates
+
+  // Shipping and Location
+  shippingMethod           String?
+  shipToLocation           String?
+  billToLocation           String?
+  deliveryShipmentTracking Json?
+
+  // Other Header Variables & Metadata
+  termsAndConditions       String?                @db.Text
+  attachments              Json? // Links or metadata
+  changeOrderReference     String?
+  communicationMethod      String?
+  invoicingBillingSummary  Json?
+  poRevisionVersionHistory Json?
+  printedSentFlag          Boolean?
+  receivingSummary         Json?
+  relatedDocuments         Json?
+  userDefinedFieldsPo      Json?
+  InvoicePurchaseOrder     InvoicePurchaseOrder[]
+}
+
+model PurchaseOrderItem {
+  id              Int           @id @default(autoincrement())
+  // Relational ID
+  purchaseOrderId Int
+  // Relationship
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+
+  // Core Item Details
+  lineNumber    Int?
+  productCode   String? // Item ID / SKU
+  description   String
+  quantity      Float
+  unitPrice     Decimal @db.Decimal(15, 2)
+  unitOfMeasure String?
+
+  // Amounts
+  amount              Decimal  @db.Decimal(15, 2) // Line Amount (quantity * unitPrice)
+  subtotal            Decimal  @db.Decimal(15, 2) // Often same as amount before other charges
+  /// Total quantity already matched/invoiced against this PO line
+  matchedQuantity     Decimal  @default(0) @db.Decimal(15, 2)
+  lineDiscountAmount  Decimal? @db.Decimal(15, 2)
+  lineDiscountPercent Float?
+  taxAmount           Decimal? @db.Decimal(15, 2)
+  taxRate             Float?
+  taxCode             String?
+
+  // Dates and Delivery
+  requiredDate       DateTime?
+  shipToLocationLine String? // Line specific ship-to
+
+  // Accounting and Categorization
+  accountAssignment String? // GL Account
+  costCenter        String?
+  itemCategory      String?
+  projectTask       String? // Project code or work order
+
+  // Status and Rules
+  lineStatus          String?
+  lineType            String? // Goods, Service, Charge, Text/Comment line
+  invoiceMatchingRule String? // e.g., "TWO_WAY", "THREE_WAY"
+
+  // Tolerances and Requirements
+  overDeliveryTolerance  Float?
+  underDeliveryTolerance Float?
+  inspectionRequired     Boolean?
+  receivingRequired      Boolean?
+
+  // References and Tracking
+  contractReference String?
+  requisitionNumber String?
+  requesterName     String?
+  requesterId       String?
+  vendorItemNumber  String?
+
+  // Timestamps
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  MatchReportLine MatchReportLine[]
+  LineConsumption LineConsumption[]
+}
+
+model ReceivingFile {
+  id                    Int                 @id @default(autoincrement())
+  company               Company             @relation(fields: [companyId], references: [id])
+  companyId             Int
+  vendor                Vendor              @relation(fields: [vendorId], references: [id])
+  vendorId              Int
+  document              Document?           @relation(fields: [documentId], references: [id])
+  documentId            Int?
+  items                 ReceivingFileItem[]
+  purchaseOrderNumber   String?
+  purchaseOrder         PurchaseOrder?      @relation(fields: [purchaseOrderId], references: [id])
+  purchaseOrderId       Int?
+  // Header-level receiving file fields
+  receiptNumber         String? // Unique identifier for the receipt transaction document
+  receiptDate           DateTime? // Date when goods/services are received
+  postingDate           DateTime? // Date used for posting in accounting/calendar
+  vendorName            String? // Name of the supplier delivering the goods
+  vendorLocation        String? // Supplier site or address for the order
+  receivingOrganization String? // Business unit or plant receiving the goods
+  shipToLocation        String? // Location where goods are received
+  receivedBy            String? // User or employee who recorded the receipt
+  receiptType           String? // Type of receipt transaction (e.g., Goods Receipt, Service Receipt)
+  receiptStatus         String? // Status of the receipt document (e.g., Open, Completed, Canceled)
+  packingSlipNumber     String? // Supplier's packing slip or delivery note ID
+  billOfLadingNumber    String? // Carrier's bill of lading or tracking number
+  carrier               String? // Shipping carrier or method used
+  carrierTrackingNumber String? // Carrier's tracking or pro number
+  headerComments        String? // General comments at receipt header
+  headerAttachments     Json? // Attachments at receipt header (e.g., scanned documents)
+  status                ReceivingFileStatus // Internal processing status
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+  deletedAt             DateTime?
+}
+
+model ReceivingFileItem {
+  id                 Int               @id @default(autoincrement())
+  receivingFile      ReceivingFile     @relation(fields: [receivingFileId], references: [id])
+  receivingFileId    Int
+  description        String
+  quantity           Float // Quantity of item received
+  /// Total quantity already matched/invoiced against this receipt line
+  matchedQuantity    Float             @default(0)
+  amount             Float // Total monetary value of the received line
+  unitOfMeasure      String // Unit of measure
+  // Line-item receiving fields
+  poLineNumber       Int? // PO line number this receipt line fulfills
+  acceptedQuantity   Float? // Quantity accepted after inspection
+  rejectedQuantity   Float? // Quantity rejected due to inspection
+  rejectionReason    String? // Reason for any rejected quantity
+  inspectionRequired Boolean? // Flag indicating if inspection is required
+  inspectionStatus   String? // Outcome of inspection (e.g., Not Inspected, Accepted, Rejected)
+  serialNumbers      Json? // Serial numbers for serial-controlled items
+  lotNumber          String? // Lot or batch number for lot-controlled items
+  expirationDate     DateTime? // Expiry date for perishable goods
+  conditionCode      String? // Condition code of received item (e.g., new, damaged)
+  deliverTo          String? // End recipient department or person within organization
+  storageLocation    String? // Inventory location or bin for received item
+  unitPrice          Float? // Unit price carried from PO for inventory valuation
+  lineStatus         String? // Status of the receipt line (e.g., Open, Closed)
+  lineComments       String? // Free-form comments at line level
+  lineAttachments    Json? // Attachments specific to this line (e.g., photos)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  MatchReportLine    MatchReportLine[]
+  LineConsumption    LineConsumption[]
+}
+
+/// Detailed report produced by the matching engine for each invoice run.
+model MatchReport {
+  id                     Int               @id @default(autoincrement())
+  invoice                Invoice           @relation(fields: [invoiceId], references: [id])
+  invoiceId              Int
+  matchType              MatchingType
+  matchScore             Float?
+  matchingEngineVersion  String?
+  lineLevelToleranceUsed Float?
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+  lines                  MatchReportLine[]
+
+  // Prevent duplicate match reports for the same invoice so matching is
+  // idempotent even under retry conditions.
+  @@unique([invoiceId])
+  @@index([invoiceId])
+}
+
+model MatchReportLine {
+  id       Int         @id @default(autoincrement())
+  report   MatchReport @relation(fields: [reportId], references: [id])
+  reportId Int
+
+  matchType              MatchingType
+  matchScore             Float?
+  matchingEngineVersion  String?
+  lineLevelToleranceUsed Float?
+
+  invoiceItem   InvoiceItem @relation(fields: [invoiceItemId], references: [id])
+  invoiceItemId Int
+
+  poItem   PurchaseOrderItem? @relation(fields: [poItemId], references: [id])
+  poItemId Int?
+
+  rfItem   ReceivingFileItem? @relation(fields: [rfItemId], references: [id])
+  rfItemId Int?
+
+  matchMethod MatchMethod
+  priceDelta  Decimal?    @db.Decimal(15, 2)
+  qtyDelta    Decimal?    @db.Decimal(15, 2)
+  status      MatchStatus
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([reportId])
+  @@index([invoiceItemId])
+}
+
+/// Records the quantity consumed from PO/RF lines by an invoice
+model LineConsumption {
+  id               Int                @id @default(autoincrement())
+  invoice          Invoice            @relation(fields: [invoiceId], references: [id])
+  invoiceId        Int
+  invoiceItem      InvoiceItem        @relation(fields: [invoiceItemId], references: [id])
+  invoiceItemId    Int
+  poItem           PurchaseOrderItem? @relation(fields: [poItemId], references: [id])
+  poItemId         Int?
+  rfItem           ReceivingFileItem? @relation(fields: [rfItemId], references: [id])
+  rfItemId         Int?
+  consumedQuantity Decimal            @db.Decimal(15, 2)
+  createdAt        DateTime           @default(now())
+  reversed         Boolean            @default(false)
+
+  @@index([invoiceId])
+  @@index([poItemId])
+  @@index([rfItemId])
+}
+
+model FraudSource {
+  id           Int       @id @default(autoincrement())
+  emailAddress String?
+  ipAddress    String?
+  vendorName   String?
+  notes        String
+  flaggedAt    DateTime?
+  company      Company?  @relation(fields: [companyId], references: [id])
+  companyId    Int?
+}
+
+model GlCode {
+  id          Int     @id @default(autoincrement())
+  company     Company @relation(fields: [companyId], references: [id])
+  companyId   Int
+  code        String
+  description String
+}
+
+model RoutingDirectory {
+  id            Int       @id @default(autoincrement())
+  bankName      String?
+  routingNumber String    @unique
+  swiftCode     String?
+  address       String
+  phoneNumber   String?
+  createdAt     DateTime?
+}
+
+model CompanyAddress {
+  id        Int      @id @default(autoincrement())
+  address   String
+  company   Company  @relation(fields: [companyId], references: [id])
+  companyId Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([companyId])
+}
+
+model FileMapping {
+  id        Int      @id @default(autoincrement())
+  company   Company  @relation(fields: [companyId], references: [id])
+  companyId Int
+  fileType  FileType
+  mapping   Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, fileType])
+}
+
+/// Defines approval flows per invoice thresholds
+model PaymentMatrix {
+  id        Int                  @id @default(autoincrement())
+  company   Company              @relation(fields: [companyId], references: [id])
+  companyId Int
+  name      String
+  isDefault Boolean              @default(false)
+  createdAt DateTime             @default(now())
+  updatedAt DateTime             @updatedAt
+  approvers PaymentMatrixEntry[]
+  Payment   Payment[]
+
+  @@index([companyId])
+}
+
+/// Approvers and clearance limits for payments
+/// Entry linking a company approver to a PaymentMatrix with an optional
+/// clearance limit and ordering (for sequential approval).
+///
+/// NOTE: The underlying table in the existing database is still named
+/// `PaymentMatrixApprover`; we keep it intact using `@@map` so no database
+/// migration is required.
+model PaymentMatrixEntry {
+  id       Int           @id @default(autoincrement())
+  matrix   PaymentMatrix @relation(fields: [matrixId], references: [id])
+  matrixId Int
+
+  // CompanyUser composite relation: ensures the approver belongs to the same company
+  approver  CompanyUser @relation(fields: [companyId, userId], references: [companyId, userId])
+  companyId Int
+  userId    Int
+
+  /// Maximum amount this approver can authorize
+  clearance Decimal @db.Decimal(15, 2)
+
+  /// Optional ordering for sequential approval mode
+  sequenceOrder Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([matrixId])
+  @@index([companyId, userId])
+}
+
+/// Tracks invoice-level approvals
+model PaymentApproval {
+  id         Int            @id @default(autoincrement())
+  invoice    Invoice        @relation(fields: [invoiceId], references: [id])
+  invoiceId  Int
+  approver   User           @relation(fields: [approverId], references: [id])
+  approverId Int
+  status     ApprovalStatus @default(Pending)
+  approvedAt DateTime?
+  comment    String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([invoiceId])
+  @@index([approverId])
+}
+
+/// Groups approved invoices into vendor payments
+model Payment {
+  id              Int            @id @default(autoincrement())
+  company         Company        @relation(fields: [companyId], references: [id])
+  companyId       Int
+  vendor          Vendor         @relation(fields: [vendorId], references: [id])
+  vendorId        Int
+  matrix          PaymentMatrix  @relation(fields: [matrixId], references: [id])
+  matrixId        Int
+  paymentMethod   PaymentMethod
+  totalAmount     Decimal        @db.Decimal(15, 2)
+  status          String         @default("Ready")
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  invoices        Invoice[]      @relation(fields: [], references: [])
+  export          PaymentExport? @relation(fields: [paymentExportId], references: [id])
+  paymentExportId Int?
+
+  @@index([companyId])
+  @@index([vendorId])
+  @@index([matrixId])
+}
+
+/// CSV exports for ACH or check payments
+model PaymentExport {
+  id           Int           @id @default(autoincrement())
+  company      Company       @relation(fields: [companyId], references: [id])
+  companyId    Int
+  exportType   PaymentMethod
+  fileUrl      String        @db.VarChar(2048)
+  paymentCount Int
+  createdAt    DateTime      @default(now())
+  Payment      Payment[]
+
+  @@index([companyId])
+}
+
+/// Generic key/value config per company (override defaults like reminder delays)
+model CompanyConfig {
+  id        Int     @id @default(autoincrement())
+  company   Company @relation(fields: [companyId], references: [id])
+  companyId Int
+  key       String
+  value     String
+
+  @@unique([companyId, key])
+  @@index([companyId])
+}
+
+model VendorInviteToken {
+  id        Int       @id @default(autoincrement())
+  vendor    Vendor    @relation(fields: [vendorId], references: [id])
+  vendorId  Int
+  tokenHash String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([vendorId])
+}
+
+// Vendor approval matrix
+model VendorMatrix {
+  id        Int                 @id @default(autoincrement())
+  company   Company             @relation(fields: [companyId], references: [id])
+  companyId Int
+  name      String
+  isDefault Boolean             @default(false)
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+  approvers VendorMatrixEntry[]
+
+  @@unique([companyId, isDefault])
+  @@index([companyId])
+}
+
+/// Entry linking a company approver to a VendorMatrix.
+/// Keeps the original table name `VendorMatrixApprover` via @@map.
+model VendorMatrixEntry {
+  id       Int          @id @default(autoincrement())
+  matrix   VendorMatrix @relation(fields: [matrixId], references: [id])
+  matrixId Int
+
+  // Reference to the approver (must belong to same company)
+  approver  CompanyUser @relation(fields: [companyId, userId], references: [companyId, userId])
+  companyId Int
+  userId    Int
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([matrixId])
+  @@index([companyId, userId])
+}
+
+model VendorApproval {
+  id         Int            @id @default(autoincrement())
+  vendor     Vendor         @relation(fields: [vendorId], references: [id])
+  vendorId   Int
+  approver   User           @relation(fields: [approverId], references: [id])
+  approverId Int
+  status     ApprovalStatus @default(Pending)
+  approvedAt DateTime?
+  comment    String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([vendorId])
+  @@index([approverId])
+}

@@ -1,0 +1,17 @@
+FROM python:3.13-slim
+
+# Install JPEG/zlib libs and build tools for Pillow
+RUN apt-get update && apt-get install -y \
+    libjpeg-dev \
+    zlib1g-dev \
+    build-essential \
+  && rm -rf /var/lib/apt/lists/*
+
+# Install dependencies (Flask, peepdf) and Gunicorn
+RUN pip install flask peepdf gunicorn
+
+COPY peepdf_server.py /srv/peepdf_server.py
+WORKDIR /srv
+
+# Use Gunicorn with 2 workers
+CMD ["gunicorn", "peepdf_server:app", "-b", "0.0.0.0:8081", "--workers", "2"]

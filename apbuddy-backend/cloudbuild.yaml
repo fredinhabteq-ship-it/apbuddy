@@ -1,0 +1,92 @@
+steps:
+  - id: Install-Proxy
+    name: gcr.io/cloud-builders/wget
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        wget -O /workspace/cloud-sql-proxy https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.16.0/cloud-sql-proxy.linux.amd64
+        chmod +x /workspace/cloud-sql-proxy
+  - id: Build
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['Install-Proxy']
+    args:
+      - build
+      - '--no-cache'
+      - '-t'
+      - >-
+        $_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:$COMMIT_SHA
+      - '-t'
+      - >-
+        $_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:latest
+      - .
+      - '-f'
+      - Dockerfile
+  - id: Push
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['Build']
+    args:
+      - push
+      - >-
+        $_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:$COMMIT_SHA
+  - id: PushLatest
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['Push']
+    args:
+      - push
+      - >-
+        $_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:latest
+  - id: Migrate
+    name: node:22-bookworm
+    waitFor: ['Push']
+    entrypoint: bash
+    secretEnv:
+      - DATABASE_URL
+    args:
+      - "-c"
+      - |
+        /workspace/cloud-sql-proxy ${_CONN_NAME} --port 3306 & sleep 2;
+        corepack enable
+        pnpm install --frozen-lockfile
+        pnpm dlx prisma migrate deploy --schema=prisma/schema.prisma
+  - id: Deploy
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
+    waitFor: ['Migrate']
+    args:
+      - run
+      - services
+      - update
+      - $_SERVICE_NAME
+      - '--platform=managed'
+      - >-
+        --image=$_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:latest
+      - >-
+        --labels=managed-by=gcp-cloud-build-deploy-cloud-run,commit-sha=$COMMIT_SHA,gcb-build-id=$BUILD_ID,gcb-trigger-id=$_TRIGGER_ID
+      - '--region=$_DEPLOY_REGION'
+      - '--quiet'
+    entrypoint: gcloud
+images:
+  - >-
+    $_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:$COMMIT_SHA
+  - >-
+    $_AR_HOSTNAME/$_AR_PROJECT_ID/$_AR_REPOSITORY/$REPO_NAME/$_SERVICE_NAME:latest
+options:
+  substitutionOption: ALLOW_LOOSE
+  logging: CLOUD_LOGGING_ONLY
+substitutions:
+  _AR_HOSTNAME: us-central1-docker.pkg.dev
+  _AR_REPOSITORY: cloud-run-source-deploy
+  _AR_PROJECT_ID: apbuddy-23987697
+  _PLATFORM: managed
+  _TRIGGER_ID: 07983f7f-b55d-4c04-bfc2-cc72933db8db
+  _SERVICE_NAME: apbuddy-backend
+  _DEPLOY_REGION: us-central1
+  _CONN_NAME: apbuddy-23987697:us-central1:apbuddy
+availableSecrets:
+  secretManager:
+  - versionName: projects/$_AR_PROJECT_ID/secrets/MIGRATION_URL/versions/latest
+    env: DATABASE_URL    
+tags:
+  - gcp-cloud-build-deploy-cloud-run
+  - gcp-cloud-build-deploy-cloud-run-managed
+  - apbuddy-backend

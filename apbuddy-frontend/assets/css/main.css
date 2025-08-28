@@ -1,0 +1,28 @@
+@import "tailwindcss";
+@import "@nuxt/ui-pro";
+
+:root {
+  /* Override UI Pro default colors */
+  --ui-primary: #3b82f6 !important;
+  --ui-secondary:rgb(53, 54, 56) !important;
+  --ui-success: #22c55e !important;
+  --ui-warning: #f59e0b !important;
+  --ui-danger: #ef4444 !important;
+  --ui-info: #3b82f6 !important;
+  
+  /* Background variations */
+  --ui-primary-bg: #eff6ff !important;
+  --ui-secondary-bg: #f1f5f9 !important;
+  --ui-success-bg: #f0fdf4 !important;
+  --ui-warning-bg: #fffbeb !important;
+  --ui-danger-bg: #fef2f2 !important;
+  --ui-info-bg: #eff6ff !important;
+  
+  /* Hover states */
+  --ui-primary-hover: #2563eb !important;
+  --ui-secondary-hover: #475569 !important;
+  --ui-success-hover: #16a34a !important;
+  --ui-warning-hover: #d97706 !important;
+  --ui-danger-hover: #dc2626 !important;
+  --ui-info-hover: #2563eb !important;
+}

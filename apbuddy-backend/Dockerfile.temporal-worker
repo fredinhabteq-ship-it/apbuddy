@@ -1,0 +1,43 @@
+FROM node:24-bookworm
+
+WORKDIR /app
+
+# Set ENV for Prisma binary target, crucial for `prisma generate`
+ENV PRISMA_CLI_BINARY_TARGETS=debian-openssl-3.0.x \
+    GRPC_DNS_AAAA_QUERY=false \
+    NODE_OPTIONS="--dns-result-order=ipv4first"
+
+# Install pnpm globally
+RUN npm i -g pnpm
+
+# Copy package.json and pnpm-lock.yaml (if it exists)
+COPY package.json pnpm-lock.yaml ./
+
+# Install dependencies using pnpm. --frozen-lockfile is good practice for reproducible builds.
+RUN pnpm install --frozen-lockfile
+
+# Copy the rest of the application source code
+COPY . .
+
+# Generate Prisma client. This will use PRISMA_CLI_BINARY_TARGETS
+# and download the appropriate query engine.
+RUN pnpm prisma generate
+
+# Build the application (e.g., transpile TypeScript to JavaScript in dist/)
+RUN pnpm run build
+
+# Create the target directory in dist for the Prisma engine
+RUN mkdir -p dist/generated/prisma
+
+# Copy the Prisma query engine to the dist directory.
+RUN if [ -f "src/generated/prisma/libquery_engine-debian-openssl-3.0.x.so.node" ]; then \
+        cp "src/generated/prisma/libquery_engine-debian-openssl-3.0.x.so.node" "dist/generated/prisma/"; \
+    else \
+        echo "Error: Prisma query engine (libquery_engine-debian-openssl-3.0.x.so.node) not found in src/generated/prisma. This is a critical error." >&2; \
+        exit 1; \
+    fi
+
+# Set the default command to run at container start.
+# This includes running database push and then starting the worker.
+# DATABASE_URL (from docker-compose environment) needs to be available at runtime for this.
+CMD ["sh", "-c", "pnpm run worker"]

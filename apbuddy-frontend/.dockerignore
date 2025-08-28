@@ -1,0 +1,16 @@
+node_modules
+
+# Exclude logs
+*.log
+logs
+
+# Exclude IDE-specific files
+.vscode
+.idea
+
+# Exclude temporary files
+*.tmp
+.DS_Store
+Thumbs.db
+
+.output
